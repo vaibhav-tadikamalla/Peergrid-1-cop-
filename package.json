@@ -1,0 +1,24 @@
+{
+  "name": "collaborative-editor",
+  "private": true,
+  "packageManager": "pnpm@8.15.0",
+  "scripts": {
+    "dev": "pnpm --parallel --filter server --filter client dev",
+    "demo": "pnpm --filter server demo",
+    "demo:win": "pnpm --filter server demo:win",
+    "build": "pnpm --filter @collab/shared build && pnpm --filter server build && pnpm --filter client build",
+    "start": "pnpm --filter server start",
+    "start:demo": "pnpm --filter server start:demo",
+    "db:migrate": "pnpm --filter server db:migrate",
+    "generate-keys": "node scripts/generate-keys.mjs",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=8.0.0"
+  },
+  "devDependencies": {
+    "playwright": "^1.58.2"
+  }
+}

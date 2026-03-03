@@ -1,0 +1,26 @@
+# ──────────────────────────────────────────────
+# PeerGrid — Local Development (infra only)
+# Start with: docker compose up -d
+# Then run:   pnpm db:migrate && pnpm dev
+# ──────────────────────────────────────────────
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: collab
+      POSTGRES_PASSWORD: collab
+      POSTGRES_DB: collab
+    ports:
+      - '5433:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U collab']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:

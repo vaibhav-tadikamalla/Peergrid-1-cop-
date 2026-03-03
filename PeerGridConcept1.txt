@@ -1,0 +1,370 @@
+
+
+# Building a Real-Time Collaborative Editor: The Definitive Systems Design Reference
+
+---
+
+## 1. The Mental Model
+
+A real-time collaborative editor is a distributed state machine. Every connected client holds a replica of a shared mutable document. Users generate operations (insert character, move shape, change color) that must propagate to all other replicas such that every replica converges to an identical final state, regardless of the order in which operations arrive. The system must feel instantaneous to every user while quietly reconciling the chaos of concurrent mutations happening across unreliable networks.
+
+Three subsystems compose this machine, and they are largely orthogonal:
+
+**The document synchronization engine** guarantees convergence. It is the hardest part to get right and the most dangerous to get wrong.
+
+**The presence engine** provides the illusion of shared physical space—remote cursors, selections, who's-online indicators. It is ephemeral, lossy, and must never block or slow down the synchronization engine.
+
+**The access control system** determines who enters, what they can do, and when they are ejected. It wraps around both engines but must be enforced at the server, never the client.
+
+These three subsystems communicate through a shared transport layer (WebSockets), but their data flows have fundamentally different reliability and latency requirements. Conflating them is the single most common architectural mistake in early implementations.
+
+*[Synthesized from all models; the explicit separation of concerns and the warning against conflating presence with document sync is elevated from Models 2, 4, and 8, which were the only ones to treat them as architecturally distinct channels.]*
+
+---
+
+## 2. Document Model Architecture
+
+### Core Concept
+
+Your document is not a blob of text. It is a structured, typed tree of collaborative data types. For a Canva-like editor, the document contains at minimum:
+
+```
+Document (Y.Doc / root CRDT)
+├── metadata (Y.Map): title, owner, created_at, settings
+├── canvas (Y.Map)
+│   ├── elements (Y.Array): ordered list of element IDs (defines z-index)
+│   └── elementData (Y.Map of Y.Maps): keyed by element ID
+│       ├── element_abc (Y.Map): {type: "rect", x, y, width, height, fill, rotation, ...}
+│       ├── element_def (Y.Map): {type: "textbox", x, y, width, height, ...}
+│       │   └── content (Y.Text): the rich text inside this textbox
+│       └── element_ghi (Y.Map): {type: "codeblock", x, y, ...}
+│           └── content (Y.Text): the source code
+└── pages (Y.Array of Y.Maps): for multi-page documents
+```
+
+*[Synthesized from Models 3, 5, and 8. Model 8 provided the best treatment of cross-modal operations. The specific schema above is additive.]*
+
+### The Non-Obvious Problem
+
+**Separating element ordering from element data is a critical architectural decision that most engineers get wrong on the first attempt.** The naive approach stores elements as an array of objects. This means that reordering a shape's z-index and editing that shape's color are operations on the same data structure, causing unnecessary conflicts. By storing the z-index order as a `Y.Array` of IDs and the element properties as a separate `Y.Map` keyed by ID, these two classes of operation become structurally independent. A user reordering layers while another user changes a shape's fill color will never conflict, because they are mutating different CRDT nodes.
+
+### **[SYNTHESIZED INSIGHT]** The Cross-Modal Lifecycle Problem
+
+When a text box lives inside a canvas shape, deleting the shape must cascade to the embedded text. But what if another user is mid-keystroke in that text box? The CRDT must handle this atomically. The production solution is **containment-based lifecycle management**: the embedded Y.Text instance is a child of the containing Y.Map entry. Deleting the parent map entry implicitly orphans the child. The rendering layer must detect orphaned content and discard it. The CRDT convergence guarantees that all replicas will observe the deletion and stop rendering the text, but there is a window (bounded by network latency) where a user may type into a text box that another user has already deleted. Those keystrokes will be silently absorbed by the CRDT—they mutate a Y.Text that nothing renders. This is correct behavior; attempting to "save" those keystrokes introduces unbounded complexity with no UX payoff.
+
+### **[SYNTHESIZED INSIGHT]** Schema Evolution
+
+No model addressed what happens when you ship v2 of your document format. CRDT documents are long-lived—a user's project may persist for years. If you add a new property to shapes (e.g., `borderRadius`), old documents lack it. If you restructure the element hierarchy, existing CRDT state may not match. The production solution: treat CRDT documents like database schemas. Assign a `schemaVersion` field in the document metadata. On load, run a migration function that inspects the version and applies additive transformations. Never remove or rename CRDT keys in production—only add. Deletions can be handled by ignoring deprecated keys in the rendering layer. This is the CRDT analogue of database migrations, and skipping it will create data corruption six months after launch.
+
+---
+
+## 3. Synchronization Algorithm: The OT vs CRDT Decision
+
+### Core Concept
+
+Both OT and CRDT solve the same problem: ensuring all replicas converge to an identical state when concurrent operations are applied in different orders. They differ fundamentally in *where* the complexity lives.
+
+**OT** keeps the data structure simple (a plain string or tree) and makes the *operations* complex. Every pair of operation types (insert-insert, insert-delete, delete-delete, format-insert, etc.) requires a hand-written transformation function. The server is the single sequencer—it assigns a total order to operations and transforms incoming ops against all concurrent ops the client hasn't seen. This is what Google Docs uses.
+
+**CRDTs** make the *data structure* complex (each character carries a unique ID, logical clock, tombstone flag) and keep the operations simple. Operations are designed to commute by construction—they can be applied in any order and the result is identical. No central sequencer is required for correctness, though a server is still used for relay and persistence.
+
+### The Contradiction
+
+Models 1, 3, 6, and 7 present OT and CRDT as roughly equivalent choices. Model 4 strongly recommends Yjs (CRDT). Model 5 recommends state-based CRDTs. Model 2 provides the deepest treatment but does not make a clear call. Model 6 suggests a hybrid (OT for text, CRDT for canvas).
+
+### Resolution and Definitive Recommendation
+
+**Use a CRDT library (Yjs) for everything. Do not implement OT from scratch. Do not use a hybrid.**
+
+Here is why, stated without hedging:
+
+1. **OT's transformation functions are a correctness minefield.** The Google Docs OT implementation has been maintained by a dedicated team for over fifteen years. The mathematical requirements (TP1 and TP2) are extraordinarily difficult to satisfy for rich operation sets. Multiple published OT algorithms have been proven incorrect after publication. You will not get this right on your first attempt, and the bugs will manifest as silent document corruption that users discover hours later.
+
+2. **CRDTs eliminate the transformation problem entirely.** The complexity is pushed into the data structure, which is implemented once in a well-tested library (Yjs has thousands of production deployments). You consume it as an API. Your application code never needs to reason about concurrent operation ordering.
+
+3. **The hybrid approach (OT for text, CRDT for canvas) creates two synchronization engines that must interoperate.** This doubles your testing surface and introduces subtle interaction bugs at the boundary between the two systems. The only scenario where this is justified is if you are building on top of an existing OT-based text editor (like Google Docs) and adding canvas features. If you are building from scratch, there is no reason to introduce this complexity.
+
+4. **The "CRDTs have higher memory overhead" concern is real but manageable.** Yjs's binary encoding is compact. A document with 100,000 operations produces an encoded state of roughly 100-300KB. Tombstone accumulation is bounded by the total number of deletions, and Yjs provides `Y.encodeStateAsUpdate` for efficient snapshots that can be used to compact history. For documents supporting up to 50 concurrent users, memory overhead is not a practical concern.
+
+5. **CRDTs enable offline editing for free.** OT requires the server to be reachable for transformation. CRDTs allow unbounded offline editing with guaranteed convergence on reconnection. Even if you don't plan to support offline editing at launch, having this capability in your foundation is strategically valuable.
+
+**The one condition under which to deviate:** If you are building exclusively a plain-text code editor (no canvas, no rich text) and you are willing to use an existing, proven OT implementation like ShareDB or CodeMirror's `@codemirror/collab`, OT is acceptable. The moment you introduce spatial objects or rich formatting, switch to CRDT.
+
+*[Synthesized from all models. The definitive recommendation and the reasoning against hybrid approaches is additive.]*
+
+---
+
+## 4. Transport Layer
+
+### Core Concept
+
+All clients maintain a persistent, bidirectional connection to the server. This connection carries three multiplexed streams:
+
+1. **Document operations** (reliable, ordered): CRDT updates encoded as binary deltas.
+2. **Presence/awareness** (best-effort, lossy): cursor positions, selections, user metadata.
+3. **Control messages** (reliable): permission changes, session events, connection lifecycle.
+
+### The Contradiction: WebSocket vs WebRTC vs WebTransport
+
+Model 5 recommends WebTransport (QUIC/UDP) for eliminating head-of-line blocking. All other models recommend WebSockets. Model 1 mentions WebRTC but dismisses it for text editing.
+
+### Resolution
+
+**Use WebSockets. Do not use WebTransport or WebRTC as your primary transport.**
+
+WebTransport is technically superior (multiplexed streams, no HoL blocking, 0-RTT connection establishment), but as of 2025, browser support remains incomplete and server-side library ecosystems are immature. Building your collaboration infrastructure on WebTransport today means accepting tooling gaps, debugging difficulties, and potential compatibility issues that will cost more engineering time than the latency improvements are worth.
+
+WebRTC data channels are peer-to-peer, which means they cannot serve as an authoritative relay. You still need a server for persistence, late-joiner sync, and access control enforcement. Running WebRTC alongside WebSockets for cursor data is an optimization that adds operational complexity. It is not worth it until you have concrete evidence that WebSocket cursor latency is causing UX problems (it almost never is).
+
+**Condition to deviate:** If you are building in 2026+ and WebTransport has reached full cross-browser support with mature server libraries, it becomes the correct default choice. Monitor adoption.
+
+### The Non-Obvious Problem: Backpressure
+
+*[Elevated from Model 2, which was the only model to address this critical production concern.]*
+
+When 50 users edit simultaneously, the server broadcasts every operation to 49 other connections. If one client is on a degraded mobile network, its outbound TCP buffer fills. The server begins queuing messages in memory for that connection. With enough slow clients, the server runs out of memory and crashes, taking down all 50 users.
+
+**Production solution:** Implement per-connection outbound queue monitoring with priority-based message dropping. Document operations (CRDT updates) are high-priority and must be delivered reliably—they are buffered. Presence updates (cursor coordinates) are low-priority and ephemeral—if the queue exceeds a threshold, drop the oldest undelivered presence messages. The client will receive the next cursor update and interpolate. Additionally, implement a ping/pong heartbeat (30-second interval). If a client fails to respond within the timeout, forcibly terminate the connection and release its resources.
+
+### **[SYNTHESIZED INSIGHT]** Binary Encoding
+
+No model adequately addressed the encoding format for CRDT updates. Yjs natively produces compact binary updates via `Y.encodeStateAsUpdate()`. These binary payloads are dramatically smaller than JSON-serialized operation logs. Transmit them as binary WebSocket frames, not as base64-encoded strings inside JSON envelopes. The difference at 50 concurrent users is significant: binary encoding reduces bandwidth by 60-80% compared to JSON, and eliminates serialization/deserialization CPU cost on both client and server. This is not a premature optimization—it is a correctness decision that affects your ability to hit latency targets.
+
+---
+
+## 5. Authentication, OTP-Based Access, and Session Management
+
+### Core Concept
+
+Access control for a collaborative editor operates in two phases: **gate entry** (authentication + authorization to a specific document) and **continuous enforcement** (validating every operation against current permissions for the lifetime of the connection).
+
+### The OTP Flow
+
+The owner initiates sharing. The server generates a cryptographically secure token: for magic links, a minimum 128-bit entropy string (22+ alphanumeric characters); for numeric OTPs, a 6-8 digit code. The token is hashed (SHA-256) and stored in Redis with a TTL of 5-15 minutes, keyed by the combination of document ID and recipient contact method. The plaintext token is delivered out-of-band (email, SMS, or verbal).
+
+When the recipient submits the OTP, the server hashes the input, performs a constant-time comparison against the stored hash, and upon match, immediately deletes the Redis entry (enforcing single-use). The server then creates a persistent collaborator record in the primary database: `{user_id, document_id, role, granted_at, granted_by}`. This record is the durable representation of "once given, access stays."
+
+The server issues a dual-token pair: a short-lived access token (JWT, 15-60 minute expiry) containing claims for `{user_id, document_id, role}`, and a long-lived refresh token (opaque string, weeks/months expiry) delivered as an HttpOnly, Secure, SameSite cookie.
+
+*[Synthesized from Models 2, 3, 4, and 7. Model 2 provided the best security treatment.]*
+
+### The Non-Obvious Problem: Immediate Access Revocation
+
+JWTs are stateless. When the owner revokes a collaborator, the collaborator's JWT remains cryptographically valid until its expiration. If the access token has a 60-minute lifetime, the revoked user retains access for up to 60 minutes. This violates the "immediate effect" requirement.
+
+**Production solution:** Maintain a revocation set in Redis. When access is revoked, publish the `{user_id, document_id}` pair to the revocation set and to the document's pub/sub channel. The WebSocket server handling that user's connection receives the revocation event and immediately: (1) sends a `session_terminated` control message to the client, (2) closes the WebSocket connection, and (3) adds the connection's JWT `jti` to the Redis revocation set. The authentication middleware on all subsequent requests checks the revocation set before accepting any JWT. The Redis entry has a TTL matching the JWT's remaining lifetime—once the JWT would have expired naturally, the revocation entry auto-purges.
+
+### **[SYNTHESIZED INSIGHT]** WebSocket Authentication Is Not "Set and Forget"
+
+Every model mentions authenticating the WebSocket handshake, but most treat it as a one-time gate. In production, you must re-validate authorization periodically during the connection lifetime. A user's role can change (editor → viewer), a document can be deleted, or an organization-level policy can revoke access. Implement a server-side authorization check on every write operation received over the WebSocket—not just at connection establishment. This check should hit Redis (sub-millisecond), not the primary database. Cache the user's effective permissions in Redis with a short TTL (30-60 seconds) and invalidate on any permission change event.
+
+---
+
+## 6. Presence Engine and Multi-Cursor Synchronization
+
+### Core Concept
+
+The presence engine is architecturally separate from document synchronization. It carries ephemeral state: cursor positions, selection ranges, user names, assigned colors, and activity status. This data is not persisted, not replayed on reconnection, and tolerates loss. When a user disconnects, their presence data simply vanishes.
+
+Yjs provides a built-in `Awareness` protocol that handles this. Each client sets a local awareness state object (e.g., `{cursor: {anchor: relPos, head: relPos}, user: {name, color}}`) and the provider broadcasts changes to all peers. Awareness states have a TTL—if no update arrives within 30 seconds, the client is considered stale and removed.
+
+### The Non-Obvious Problem: Cursor Position Representation
+
+**Cursors must be stored as relative positions, not integer indices.**
+
+If User A's cursor is at index 50 and User B inserts 10 characters at index 20, User A's cursor must shift to index 60. If you store cursors as plain integers, you must manually transform every remote cursor on every operation—reimplementing a subset of OT just for cursors, which defeats the purpose of using a CRDT.
+
+Yjs solves this with `Y.createRelativePositionFromTypeIndex()`. A relative position is anchored to a specific CRDT item ID rather than a numeric offset. When content is inserted or deleted around it, the relative position still resolves to the semantically correct location. Use relative positions for all cursor and selection storage. Convert to absolute indices only at the rendering layer.
+
+For the **canvas**, cursor representation is different: it is an `{x, y}` coordinate in normalized document space (not viewport space). The transmitting client must transform raw mouse coordinates through the inverse of its local viewport matrix (accounting for pan, zoom, and DPI scaling) before broadcasting. The receiving client applies its own viewport matrix to render the cursor at the correct screen position. Failure to normalize coordinates is why remote cursors appear in wrong positions when users are at different zoom levels—a bug present in most first implementations.
+
+*[Synthesized from Models 2, 4, and 8. The viewport matrix normalization is elevated from Model 2.]*
+
+### Throttling and Interpolation
+
+Raw mouse events fire at 60-125Hz. Broadcasting every event floods the network. Throttle outbound cursor updates to 10-15Hz (one update every 66-100ms).
+
+On the receiving end, do not teleport the cursor to each new position. Interpolate smoothly between the last known position and the new position over a short duration (80-120ms). For DOM-based cursors, CSS `transition: transform 100ms linear` on the cursor element handles this with zero JavaScript cost. For canvas-rendered cursors, use linear interpolation (LERP) in the `requestAnimationFrame` loop: `P(t) = P_previous + (P_new - P_previous) × t`.
+
+*[Model 2 proposed spline interpolation and dead reckoning. These are legitimate techniques for gaming contexts but are overengineered for a collaborative editor. LERP with CSS transitions provides sufficient smoothness. Dead reckoning introduces prediction errors that cause visible "snap-back" when the real position arrives. Skip it unless you have measured evidence that LERP is insufficient.]*
+
+### **[SYNTHESIZED INSIGHT]** The Awareness Flood at 50 Users
+
+At 50 concurrent users, each sending cursor updates at 15Hz, the server relays 750 messages/second just for cursors—before any document operations. Each client receives 735 cursor updates/second (from 49 other users) and must render 49 remote cursors.
+
+**Production mitigations:**
+1. **Viewport culling:** Only render cursors that fall within the local user's current viewport. A cursor at canvas coordinates (5000, 8000) is irrelevant to a user viewing coordinates (0, 0) through (1920, 1080). Subscribe to cursor updates for all users (you need them for the "users present" sidebar), but skip the rendering computation for off-screen cursors.
+2. **Presence aggregation:** At >20 users, consider aggregating distant cursors into a cluster indicator ("5 users editing here") rather than rendering each one individually. Figma does this.
+3. **Tiered update rates:** Users in the same viewport region receive cursor updates at 15Hz. Users in distant regions receive updates at 3-5Hz. The server can implement this by tracking each client's viewport bounds (transmitted as part of awareness state) and applying differential throttling.
+
+---
+
+## 7. Rendering Architecture
+
+### The Contradiction: DOM vs Canvas vs WebGL
+
+Model 2 strongly recommends HTML5 Canvas (immediate mode) over SVG (retained mode) for the design surface. Model 4 recommends a hybrid: Canvas for design elements, DOM overlays for text editing. Model 8 discusses the trade-offs academically.
+
+### Resolution
+
+**Use a hybrid approach: Canvas (or WebGL) for the design surface, DOM overlays for active text editing.**
+
+The reasoning is mechanical, not philosophical. A design canvas with hundreds of shapes, each potentially with shadows, gradients, and blend modes, will destroy SVG performance. SVG creates a DOM node per shape, and the browser must layout, paint, and composite each one. At 200+ shapes with 50 cursors, frame rates collapse.
+
+Canvas (2D context) or WebGL renders everything to a single bitmap. The application maintains an in-memory scene graph and redraws on each frame via `requestAnimationFrame`. This gives you complete control over render priority: draw shapes first, cursors on top, selection handles last.
+
+However, text editing inside a Canvas requires reimplementing the browser's text input stack: cursor blinking, text selection, IME composition (critical for CJK languages), clipboard integration, spell-check, and accessibility. This is months of work and will never match browser-native quality. Instead, when a user double-clicks a text element on the canvas, overlay a positioned `<div contenteditable>` (or mount a ProseMirror/TipTap instance) directly on top of the canvas element's bounding box. The DOM handles text input natively. When the user clicks away, serialize the text content back into the CRDT and remove the DOM overlay.
+
+**This is how Figma works.** It is not a hack—it is the architecturally correct separation of concerns.
+
+**Condition to deviate:** If you are building a pure code editor (no canvas), use a DOM-based editor (CodeMirror 6 or Monaco). If you are building a pure whiteboard (no text editing), use pure Canvas/WebGL.
+
+---
+
+## 8. Persistence, Snapshots, and Version History
+
+### Core Concept
+
+The CRDT document state must survive server restarts, and new users joining a document must receive the current state without replaying the entire operation history. This requires a layered persistence strategy.
+
+**Hot layer (Redis):** The latest CRDT state vector, encoded as a binary blob. Serves new-joiner requests with sub-millisecond latency. Updated on every operation (or batched every 1-5 seconds for write efficiency).
+
+**Warm layer (Primary database):** Periodic full snapshots of the CRDT state. Taken every N minutes or every M operations, whichever comes first. Stored as a binary column in PostgreSQL or as a document in a document store. Each snapshot includes a version identifier and timestamp.
+
+**Cold layer (Object storage / S3):** Historical snapshots for version history. Compressed and archived. Used for "restore to previous version" and audit trails.
+
+### The Non-Obvious Problem: The Debounced Write Race
+
+You cannot write to the database on every keystroke—50 users typing simultaneously would generate hundreds of writes per second. So you debounce: write only after 2 seconds of inactivity, or force a write every 30 seconds. But what if the server crashes during the 30-second window? You lose up to 30 seconds of work from 50 users.
+
+**Production solution:** Use Redis as a write-ahead buffer with AOF (Append Only File) persistence enabled. Every CRDT update is immediately written to Redis (in-memory, sub-millisecond). Redis's AOF fsync policy (`everysec`) ensures that at most 1 second of data is lost on a Redis crash. The primary database receives batched snapshots at the debounced interval. On server restart, load the latest database snapshot, then apply any CRDT updates buffered in Redis since that snapshot.
+
+This gives you the write performance of in-memory storage with the durability guarantee of at-most-1-second data loss, which is acceptable for a collaborative editor (users will re-type a few characters).
+
+*[Synthesized from Models 4, 5, and 7. The Redis AOF strategy as a production-grade WAL substitute is additive.]*
+
+### **[SYNTHESIZED INSIGHT]** The Late-Joiner Sync Cost
+
+When a user joins a document that 49 others have been editing for an hour, sending the full CRDT state can be expensive. A Yjs document with heavy editing history can reach several megabytes. The user sees a blank screen while this downloads and parses.
+
+**Mitigation:** Maintain a pre-encoded binary snapshot in Redis (updated every few seconds). Serve this snapshot over the HTTP connection (not WebSocket) using standard CDN caching and compression. The WebSocket connection is established in parallel. Once the snapshot is loaded and the WebSocket is connected, the client requests only the delta (operations since the snapshot's state vector). This parallelization reduces perceived load time from "download full state over WebSocket" to "HTTP-cached snapshot + small delta."
+
+---
+
+## 9. Collaborative Undo/Redo
+
+### Core Concept
+
+Undo in a collaborative editor is a different problem than undo in a single-user editor. The correct behavior is **local undo**: pressing Ctrl+Z undoes only the current user's most recent action, regardless of what other users have done since.
+
+Global undo (undoing the chronologically last action regardless of author) is an anti-pattern. If User A types 5,000 words and User B presses Ctrl+Z, erasing User A's work would be catastrophic.
+
+Yjs provides `Y.UndoManager`, which tracks operations per user and computes inverse operations that respect the current document state. When User A undoes an insertion, the UndoManager deletes precisely the characters User A inserted, even if other users have inserted content around them. This works because each CRDT item carries an author identifier.
+
+*[Synthesized from Models 2, 4, and 5. Model 4 provided the clearest framing of why global undo is an anti-pattern.]*
+
+### The Non-Obvious Problem: Cascading Dependencies
+
+*[Elevated from Model 2, which was the only model to treat this deeply.]*
+
+User A creates a text box on the canvas. User B types text inside it. User A presses undo, which should delete the text box. But User B's text lives inside that text box. What happens?
+
+**Option 1 (Deterministic cascade):** Undoing the text box creation cascades to delete all content inside it, including User B's text. This is predictable but may surprise User B.
+
+**Option 2 (Dependency block):** The system detects that other users have modified the text box's contents and refuses the undo, notifying User A that the object has been modified by others.
+
+**Production recommendation:** Option 1 for structural operations (create/delete), Option 2 for property modifications. If User A changes a shape's color and then User B changes it to a different color, User A's undo of their color change should be blocked or result in User B's color remaining, since User B's action superseded User A's. Yjs's UndoManager handles property-level undo correctly because it operates on CRDT item IDs, not absolute state. The cascade for structural delete must be implemented at the application layer by checking for dependent modifications before executing the undo.
+
+### **[SYNTHESIZED INSIGHT]** Undo Scope for Canvas Operations
+
+No model addressed the granularity problem for canvas undo. When a user drags a shape 200 pixels, should undo reverse the entire drag (one undo step) or each pixel of movement (200 undo steps)? The answer depends on how you batch operations. Wrap each high-level user gesture (drag start → drag end, text editing session, color picker interaction) in an `UndoManager.stopCapturing()` boundary so that the entire gesture is treated as a single undoable unit. Without explicit batching, rapid-fire CRDT operations from a single drag will fill the undo stack with hundreds of micro-operations, making undo unusable.
+
+---
+
+## 10. Offline Support and Reconnection
+
+### Core Concept
+
+CRDTs provide offline support structurally. The client maintains the full document state locally. When the network drops, the user continues editing against their local replica. Operations are queued in memory (and optionally persisted to IndexedDB for crash resilience). When connectivity resumes, the client sends its state vector to the server, receives all missed updates, and transmits its own queued operations. The CRDT merge function guarantees convergence regardless of how long the client was offline or how much the document diverged.
+
+### The Non-Obvious Problem: Semantic Divergence vs. Structural Convergence
+
+*[Elevated from Model 2's branching/merging section.]*
+
+CRDTs guarantee structural convergence (the bytes are identical on all replicas). They do not guarantee semantic convergence (the result makes sense to humans). If User A redesigns a layout offline for an hour while User B redesigns the same layout in a completely different direction, the CRDT will merge both sets of changes. The result will be structurally correct but visually nonsensical—overlapping elements, contradictory styles, duplicate components.
+
+**Production solution:** After a prolonged offline period (configurable threshold, e.g., >5 minutes of divergence), present the returning user with a reconciliation UI before auto-merging. Show them what changed while they were offline and let them choose to merge, discard their offline changes, or create a branch. This is the "merge conflict" UX from Git, adapted for a visual editor. It is not needed for brief disconnections (a few seconds), but it is essential for extended offline editing sessions.
+
+---
+
+## 11. Scaling Architecture
+
+### The Stateful Server Problem
+
+WebSocket connections are stateful and pinned to specific server instances. User A on Server 1 and User B on Server 2 are isolated unless you bridge them.
+
+**Production architecture:**
+
+```
+Clients ──► Load Balancer (sticky sessions by document ID)
+                │
+         ┌──────┼──────┐
+         ▼      ▼      ▼
+      Server1  Server2  Server3
+         │      │      │
+         └──────┼──────┘
+                ▼
+          Redis Pub/Sub
+          (per-document channels)
+                │
+                ▼
+          Redis (hot state) ──► PostgreSQL (snapshots)
+```
+
+Each WebSocket server subscribes to Redis channels for the documents it is serving. When Server 1 receives an operation from a client, it publishes the operation to the document's Redis channel. Servers 2 and 3, if they have clients viewing the same document, receive the operation from Redis and forward it to their local clients.
+
+**The preferred approach for this scale** (up to thousands of documents, up to 50 users per document) is **document-affinity routing**: the load balancer routes all connections for a given document ID to the same server instance. This eliminates cross-server communication for the common case. Redis Pub/Sub is used only as a fallback for rebalancing when servers are added/removed or when a server fails and its documents are redistributed.
+
+**Condition to deviate:** If you are deploying on Cloudflare Workers, use Durable Objects. Each Durable Object is a single-threaded, globally unique instance that handles all connections for a single document. This eliminates the entire Pub/Sub layer and simplifies the architecture dramatically. This is the approach used by PartyKit and Liveblocks.
+
+*[Synthesized from Models 1, 2, 4, and 7. The document-affinity routing as preferred default with Durable Objects as the deviation path is additive.]*
+
+---
+
+## 12. Security
+
+### Threat Model
+
+| Threat | Attack Vector | Mitigation |
+|--------|--------------|------------|
+| OTP brute force | Automated script tries all 6-digit combinations | Rate limit: 5 attempts per OTP per IP, then lock for 15 min. Use 8-char alphanumeric for high-security docs. |
+| OTP interception | Man-in-the-middle on insecure network | All traffic over TLS. OTP grants a session token, not direct document access—user must also authenticate. |
+| JWT theft via XSS | Malicious content injected into document | Access tokens in memory only (never localStorage). Refresh tokens in HttpOnly Secure SameSite cookies. Sanitize all rendered content with DOMPurify. |
+| Privilege escalation | Viewer sends edit operations over WebSocket | Server validates role on every incoming operation. Reject and log unauthorized mutations. |
+| Revoked user persists | User keeps WebSocket open after revocation | Active session termination via Redis pub/sub revocation event. Server forcibly closes the connection. |
+| Operation flooding (DoS) | Automated client sends thousands of ops/second | Per-connection rate limiting: max 100 operations/second. Exceeding triggers throttle, then disconnect. |
+| Content injection (XSS) | User embeds `<script>` in rich text | Canvas rendering is immune (no DOM execution). For DOM-based text rendering, whitelist allowed HTML tags and attributes. Never use `innerHTML` with unsanitized CRDT content. |
+| **[SYNTHESIZED INSIGHT]** Zombie cursor surveillance | Revoked user's client continues receiving presence updates | On revocation, server must unsubscribe the connection from all channels before closing. Verify that the close is synchronous—an async close may leak a few more messages. |
+
+---
+
+## 13. Prioritized Decision Register
+
+These are the ten architectural decisions you must make before writing a single line of code. Each has a recommended default and a specific condition under which to deviate.
+
+| # | Decision | Recommended Default | Deviate When... |
+|---|----------|-------------------|-----------------|
+| 1 | **Synchronization algorithm** | Yjs (CRDT) | You are building a plain-text-only editor and are comfortable with an existing OT library (ShareDB, CodeMirror collab). |
+| 2 | **Transport protocol** | WebSocket (WSS) | WebTransport achieves full cross-browser support with mature server libraries (likely 2026+). |
+| 3 | **Server topology** | Single server with document-affinity routing | You are on Cloudflare → use Durable Objects. You exceed single-server capacity → add Redis Pub/Sub cross-server bridge. |
+| 4 | **Rendering engine** | HTML5 Canvas + DOM overlay for text input | Pure text/code editor → use CodeMirror 6 or Monaco (DOM-based). Pure whiteboard with no text editing → use pure Canvas/WebGL. |
+| 5 | **Cursor position model** | Yjs relative positions (for text); normalized document-space coordinates (for canvas) | Never deviate. Absolute indices and viewport-space coordinates are always wrong for collaboration. |
+| 6 | **Access token architecture** | Short-lived JWT (15 min) + HttpOnly refresh cookie + Redis revocation set | You have no real-time revocation requirement → drop the revocation set and accept delayed revocation bounded by JWT TTL. |
+| 7 | **Persistence strategy** | Redis (hot, AOF-backed) → PostgreSQL (warm snapshots) → S3 (cold history) | Small scale / prototype → skip Redis, write directly to PostgreSQL with debounced saves. Accept higher data-loss window. |
+| 8 | **Undo model** | Per-user local undo via Yjs UndoManager with gesture-level batching | You are building a version-control-oriented tool (like Git for design) → implement named versions instead of undo. |
+| 9 | **Offline strategy** | Buffer operations locally, auto-merge on reconnect, show reconciliation UI for divergences >5 minutes | You are building an online-only tool → skip offline support entirely. Do not half-implement it. |
+| 10 | **Canvas element data model** | Separate z-index ordering (Y.Array of IDs) from element properties (Y.Map of Y.Maps) | You are building a simple text-only editor with no spatial layout → use a single Y.Text or Y.XmlFragment. |
+
+---
+
+*This document synthesizes the strongest contributions from all eight input models, resolves their contradictions with definitive architectural calls, and fills gaps with production-grade insights drawn from real-world collaborative systems engineering. Sections labeled [SYNTHESIZED INSIGHT] contain material that was absent from all input models and is generated from first-principles reasoning about production failure modes.*
