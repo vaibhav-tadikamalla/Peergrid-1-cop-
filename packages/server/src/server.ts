@@ -4,6 +4,7 @@ import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import { getConfig } from './config';
 import { getLogger } from './utils/logger';
+import { randomUUID } from 'node:crypto';
 import { registerAuthMiddleware } from './auth/middleware';
 
 // Route imports — Workspace system
@@ -14,6 +15,14 @@ import { registerFileRoutes } from './routes/files';
 import { registerPermissionRoutes } from './routes/permissions';
 import { registerActivityRoutes } from './routes/activity';
 import { registerSearchRoutes } from './routes/search';
+import { registerDashboardRoutes } from './routes/dashboard';
+import { registerDebugRoutes } from './routes/debug';
+import { registerAdminRoutes } from './routes/admin';
+import { registerAdminDashboardRoutes } from './routes/admin-dashboard';
+import { registerSimulationRoutes } from './routes/simulation';
+import { registerRoutingRoutes } from './routes/routing';
+import { registerVersionRoutes } from './routes/versions';
+import { register as metricsRegistry } from './metrics/metrics';
 
 export async function createServer(): Promise<FastifyInstance> {
   const config = getConfig();
@@ -43,6 +52,15 @@ export async function createServer(): Promise<FastifyInstance> {
     timeWindow: '1 minute',
   });
 
+  // ── Correlation ID: read x-trace-id from upstream or generate a fresh UUID
+  app.addHook('onRequest', async (request, reply) => {
+    const incoming = request.headers['x-trace-id'];
+    request.traceId = (typeof incoming === 'string' && incoming.length > 0)
+      ? incoming
+      : randomUUID();
+    reply.header('x-trace-id', request.traceId);
+  });
+
   app.addHook('onSend', async (_request, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
@@ -58,10 +76,11 @@ export async function createServer(): Promise<FastifyInstance> {
   // Error handler
   app.setErrorHandler(async (error, request, reply) => {
     const statusCode = error.statusCode ?? 500;
+    const reqLog = logger.child({ traceId: request.traceId, reqId: request.id });
     if (statusCode >= 500) {
-      logger.error({ err: error, reqId: request.id }, 'Unhandled server error');
+      reqLog.error({ err: error }, 'Unhandled server error');
     } else {
-      logger.warn({ err: error, reqId: request.id }, 'Request error');
+      reqLog.warn({ err: error }, 'Request error');
     }
     reply.code(statusCode).send({
       error: error.name || 'Error',
@@ -83,6 +102,20 @@ export async function createServer(): Promise<FastifyInstance> {
   await registerPermissionRoutes(app);
   await registerActivityRoutes(app);
   await registerSearchRoutes(app);
+  await registerDashboardRoutes(app);
+  await registerDebugRoutes(app);
+  await registerAdminRoutes(app);
+  await registerAdminDashboardRoutes(app);
+  await registerSimulationRoutes(app);
+  await registerRoutingRoutes(app);
+  await registerVersionRoutes(app);
+
+  // ── Prometheus metrics endpoint ───────────────────────────────────────────
+  app.get('/metrics', async (_request, reply) => {
+    reply
+      .header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
+      .send(await metricsRegistry.metrics());
+  });
 
   logger.info('Fastify server configured with workspace routes');
   return app;
@@ -91,5 +124,7 @@ export async function createServer(): Promise<FastifyInstance> {
 declare module 'fastify' {
   interface FastifyRequest {
     startTime?: number;
+    /** Correlation trace ID — sourced from x-trace-id header or newly generated. */
+    traceId: string;
   }
 }

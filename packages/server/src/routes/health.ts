@@ -34,4 +34,31 @@ export async function registerHealthRoutes(app: FastifyInstance): Promise<void> 
       timestamp: new Date().toISOString(),
     });
   });
+
+  // GET /health/db — pool saturation metrics
+  app.get('/health/db', async (_request, reply) => {
+    const pool = getPool();
+    try {
+      await pool.query('SELECT 1');
+      return reply.code(200).send({
+        status: 'ok',
+        db: {
+          connected: true,
+          totalConnections: pool.totalCount,
+          idleConnections: pool.idleCount,
+          waitingClients: pool.waitingCount,
+        },
+      });
+    } catch {
+      return reply.code(500).send({
+        status: 'error',
+        db: {
+          connected: false,
+          totalConnections: pool.totalCount,
+          idleConnections: pool.idleCount,
+          waitingClients: pool.waitingCount,
+        },
+      });
+    }
+  });
 }

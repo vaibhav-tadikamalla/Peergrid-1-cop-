@@ -53,3 +53,11 @@ export function createRequestLogger(
     documentId,
   });
 }
+
+// Child logger factory for trace-ID–scoped logging
+export function createTraceLogger(
+  traceId: string,
+  extra?: Record<string, unknown>,
+): pino.Logger {
+  return getLogger().child({ traceId, ...extra });
+}

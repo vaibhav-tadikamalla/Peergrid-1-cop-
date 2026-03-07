@@ -3,6 +3,22 @@ import { query } from '../db/pool';
 export type WorkspaceRole = 'owner' | 'editor' | 'viewer';
 
 /**
+ * Callback invoked after a permission change is committed to the DB.
+ * (folderId, userId) — the collaboration server uses these to close any live
+ * connections that are no longer authorised.
+ */
+type PermissionChangeHook = (folderId: string, userId: string) => void;
+let _permissionChangeHook: PermissionChangeHook | null = null;
+
+/**
+ * Register a hook that fires after every revokeRole or role-downgrade-to-viewer.
+ * Intended to be called once at startup by the collaboration layer.
+ */
+export function setPermissionChangeHook(hook: PermissionChangeHook): void {
+  _permissionChangeHook = hook;
+}
+
+/**
  * Folder-level permission service.
  * Permissions cascade from folder to all files within it.
  */
@@ -74,6 +90,10 @@ export const permissionService = {
        DO UPDATE SET role = EXCLUDED.role, granted_at = NOW()`,
       [folderId, userId, role],
     );
+    // Downgrading an active editor/owner to viewer must close their live connections
+    if (role === 'viewer') {
+      _permissionChangeHook?.(folderId, userId);
+    }
   },
 
   /** Remove a user's permission for a folder. */
@@ -82,6 +102,8 @@ export const permissionService = {
       'DELETE FROM folder_permissions WHERE folder_id = $1 AND user_id = $2',
       [folderId, userId],
     );
+    // Fire after DB commit so the WS layer sees a consistent permission state
+    _permissionChangeHook?.(folderId, userId);
   },
 
   /** List all permissions for a folder. */

@@ -76,13 +76,6 @@ export async function registerPermissionRoutes(app: FastifyInstance): Promise<vo
 
     await permissionService.revokeRole(params.data.folderId, params.data.userId);
 
-    // Disconnect revoked user's active WebSocket connections for this folder
-    const { getCollaborationServerInstance } = await import('../websocket');
-    const collabServer = getCollaborationServerInstance();
-    if (collabServer) {
-      collabServer.disconnectUserFromFolder(params.data.userId, params.data.folderId);
-    }
-
     const { activityService } = await import('../services/activityService');
     await activityService.log(requestingUserId, 'role_revoked', 'folder', params.data.folderId, {
       targetUserId: params.data.userId,

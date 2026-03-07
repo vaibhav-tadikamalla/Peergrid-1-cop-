@@ -6,6 +6,9 @@ import { createPool, shutdownPool, query } from './db/pool';
 import { initializeKeys } from './auth/jwt';
 import { createServer } from './server';
 import { CollaborationServer, setCollaborationServerInstance } from './websocket';
+import { InMemoryRoomStore } from './ws/RoomStore';
+import { RedisRoomStore } from './ws/RedisRoomStore';
+import { setPermissionChangeHook } from './services/workspacePermissionService';
 
 async function assertPortAvailable(port: number, host: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
@@ -65,8 +68,23 @@ async function main(): Promise<void> {
   const app = await createServer();
 
   // 6. WebSocket collaboration
-  const collabServer = new CollaborationServer();
+  //    ROOM_STORE=redis  → distributed RedisRoomStore (requires REDIS_URL)
+  //    ROOM_STORE=memory → in-process InMemoryRoomStore (default)
+  const roomStore =
+    process.env['ROOM_STORE'] === 'redis'
+      ? new RedisRoomStore()
+      : new InMemoryRoomStore();
+  logger.info(
+    { backend: process.env['ROOM_STORE'] === 'redis' ? 'redis' : 'memory' },
+    'RoomStore initialised',
+  );
+
+  const collabServer = new CollaborationServer(roomStore);
   setCollaborationServerInstance(collabServer);
+  // Wire the permission-change hook so revocations/downgrades close live WS connections
+  setPermissionChangeHook((folderId, userId) => {
+    collabServer.disconnectUserFromFolder(userId, folderId);
+  });
   app.server.on('upgrade', (request, socket, head) => {
     void collabServer.handleUpgrade(request, socket, head);
   });
@@ -80,6 +98,9 @@ async function main(): Promise<void> {
     logger.info({ signal }, 'Shutting down gracefully…');
 
     try { await collabServer.shutdown(); } catch (e) { logger.error(e, 'WS shutdown error'); }
+    if (roomStore instanceof RedisRoomStore) {
+      try { await roomStore.close(); } catch (e) { logger.error(e, 'RoomStore close error'); }
+    }
     try { await app.close(); } catch (e) { logger.error(e, 'Fastify close error'); }
     try { await shutdownPool(); } catch (e) { logger.error(e, 'DB pool shutdown error'); }
 
