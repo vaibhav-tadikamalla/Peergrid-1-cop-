@@ -10,6 +10,8 @@
     "start": "pnpm --filter server start",
     "start:demo": "pnpm --filter server start:demo",
     "db:migrate": "pnpm --filter server db:migrate",
+    "stress:32": "node packages/server/stress/stress.mjs 32",
+    "bench": "node bench/benchmark.mjs",
     "generate-keys": "node scripts/generate-keys.mjs",
     "docker:up": "docker compose up -d",
     "docker:down": "docker compose down"
