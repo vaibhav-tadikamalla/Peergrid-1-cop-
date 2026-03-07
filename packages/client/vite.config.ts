@@ -18,6 +18,14 @@ export default defineConfig({
         target: 'http://localhost:4850',
         changeOrigin: true,
       },
+      '/admin': {
+        target: 'http://localhost:4850',
+        changeOrigin: true,
+      },
+      '/debug': {
+        target: 'http://localhost:4850',
+        changeOrigin: true,
+      },
       '/ws': {
         target: 'ws://localhost:4850',
         ws: true,

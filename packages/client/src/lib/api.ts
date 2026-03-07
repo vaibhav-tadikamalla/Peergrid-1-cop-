@@ -1,4 +1,12 @@
 import ky from 'ky';
+import type {
+  VersionMeta,
+  VersionDetail,
+  VersionListResponse,
+  RestoreResponse,
+} from '@/features/workspace/history/types';
+
+export type { VersionMeta, VersionDetail, VersionListResponse, RestoreResponse };
 
 // Lazy import to avoid circular dependency
 function getTokenManager() {
@@ -55,3 +63,24 @@ export const api = ky.create({
     ],
   },
 });
+
+// ── Document Version History API ─────────────────────────────────────────────
+export const versionsApi = {
+  list: (fileId: string, limit = 50, offset = 0): Promise<VersionListResponse> =>
+    api
+      .get(`api/files/${fileId}/versions`, { searchParams: { limit, offset } })
+      .json<VersionListResponse>(),
+
+  get: (fileId: string, versionId: string): Promise<VersionDetail> =>
+    api.get(`api/files/${fileId}/versions/${versionId}`).json<VersionDetail>(),
+
+  createCheckpoint: (fileId: string, label: string): Promise<VersionMeta> =>
+    api
+      .post(`api/files/${fileId}/versions`, { json: { label } })
+      .json<VersionMeta>(),
+
+  restore: (fileId: string, versionId: string): Promise<RestoreResponse> =>
+    api
+      .post(`api/files/${fileId}/versions/${versionId}/restore`)
+      .json<RestoreResponse>(),
+};

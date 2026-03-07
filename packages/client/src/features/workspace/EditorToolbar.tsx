@@ -4,6 +4,8 @@ import { cn } from '@/lib/utils/cn';
 
 interface EditorToolbarProps {
   editor: Editor;
+  onHistory?: () => void;
+  onComments?: () => void;
 }
 
 function ToolBtn({
@@ -35,7 +37,7 @@ function Divider() {
   return <div className="w-px h-5 bg-border mx-0.5" />;
 }
 
-export function EditorToolbar({ editor }: EditorToolbarProps) {
+export function EditorToolbar({ editor, onHistory, onComments }: EditorToolbarProps) {
   return (
     <div className="flex items-center gap-0.5 px-3 py-1.5 border-b border-border bg-surface-1 flex-wrap">
       {/* Text formatting */}
@@ -227,6 +229,31 @@ export function EditorToolbar({ editor }: EditorToolbarProps) {
           <line x1="3" y1="12" x2="21" y2="12" />
         </svg>
       </ToolBtn>
+
+      {/* History */}
+      {onHistory && (
+        <>
+          <Divider />
+          <ToolBtn onClick={onHistory} title="Document History">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="12" cy="12" r="10" />
+              <polyline points="12 6 12 12 16 14" />
+            </svg>
+          </ToolBtn>
+        </>
+      )}
+
+      {/* Comments */}
+      {onComments && (
+        <>
+          <Divider />
+          <ToolBtn onClick={onComments} title="Comments">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+          </ToolBtn>
+        </>
+      )}
     </div>
   );
 }

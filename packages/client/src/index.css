@@ -107,6 +107,21 @@
   }
 }
 
+/* ── Comment marks ──────────────────────────────────────────────────── */
+
+.comment-mark {
+  background-color: rgba(251, 191, 36, 0.18);
+  border-bottom: 2px solid rgba(251, 191, 36, 0.6);
+  border-radius: 2px;
+  padding-bottom: 1px;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+
+.comment-mark:hover {
+  background-color: rgba(251, 191, 36, 0.38);
+}
+
 /* ── TipTap editor ──────────────────────────────────────────────────── */
 
 .tiptap-wrapper .tiptap {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Collaboration from '@tiptap/extension-collaboration';
@@ -14,12 +14,17 @@ import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { useAuth } from '@/lib/auth/AuthContext';
 import { EditorToolbar } from './EditorToolbar';
 import { ActiveUsers } from './ActiveUsers';
+import { HistoryPanel } from './history/HistoryPanel';
+import { CommentMark } from '@/extensions/commentMark';
+import { CommentSidebar } from './comments/CommentSidebar';
+import { AddCommentButton } from './comments/AddCommentButton';
+import { useCommentStore } from '@/stores/commentStore';
 
 export function FileEditor() {
   const { activeFile, activeFolder, loadContributors, loadFileActivity } = useWorkspaceStore();
   const { user } = useAuth();
 
-  const { ydoc, awareness, status, connectedUsers, userColor } = useCollaboration({
+  const { ydoc, awareness, status, connectedUsers, userColor, permissionError } = useCollaboration({
     fileId: activeFile?.id ?? null,
     userName: user?.displayName ?? 'Anonymous',
   });
@@ -55,6 +60,7 @@ export function FileEditor() {
         TaskItem.configure({ nested: true }),
         TextAlign.configure({ types: ['heading', 'paragraph'] }),
         Underline,
+        CommentMark,
       ],
       editorProps: {
         attributes: {
@@ -67,6 +73,9 @@ export function FileEditor() {
 
   const isReadOnly = activeFolder?.role === 'viewer';
 
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const { sidebarOpen: commentSidebarOpen, toggleSidebar: toggleCommentSidebar } = useCommentStore();
+
   useEffect(() => {
     if (editor && isReadOnly) {
       editor.setEditable(false);
@@ -78,7 +87,7 @@ export function FileEditor() {
   if (!activeFile) return null;
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col h-full relative">
       {/* Top bar */}
       <div className="flex items-center gap-3 px-4 py-2 border-b border-border bg-surface-1">
         <div className="flex-1 min-w-0">
@@ -94,6 +103,37 @@ export function FileEditor() {
 
         <ConnectionIndicator status={status} />
 
+        {/* History button — always visible regardless of role */}
+        <button
+          onClick={() => setHistoryOpen((v) => !v)}
+          title="Document History"
+          className={`w-7 h-7 flex items-center justify-center rounded-lg transition-colors ${
+            historyOpen
+              ? 'bg-accent text-white'
+              : 'text-text-muted hover:text-text-primary hover:bg-surface-3'
+          }`}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <circle cx="12" cy="12" r="10" />
+            <polyline points="12 6 12 12 16 14" />
+          </svg>
+        </button>
+
+        {/* Comments button — always visible regardless of role */}
+        <button
+          onClick={toggleCommentSidebar}
+          title="Comments"
+          className={`w-7 h-7 flex items-center justify-center rounded-lg transition-colors ${
+            commentSidebarOpen
+              ? 'bg-accent text-white'
+              : 'text-text-muted hover:text-text-primary hover:bg-surface-3'
+          }`}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+        </button>
+
         {isReadOnly && (
           <span className="text-[10px] px-2 py-0.5 rounded-full bg-yellow-500/20 text-yellow-400 font-medium">
             Read-only
@@ -103,7 +143,14 @@ export function FileEditor() {
 
       {/* Toolbar */}
       {editor && !isReadOnly && (
-        <EditorToolbar editor={editor} />
+        <EditorToolbar editor={editor} onHistory={() => setHistoryOpen(true)} onComments={toggleCommentSidebar} />
+      )}
+
+      {/* Permission error banner */}
+      {permissionError && (
+        <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/20 text-red-400 text-xs font-medium">
+          {permissionError}
+        </div>
       )}
 
       {/* Editor */}
@@ -112,6 +159,29 @@ export function FileEditor() {
           <EditorContent editor={editor} />
         </div>
       </div>
+
+      {/* Document History panel */}
+      {historyOpen && activeFile?.id && (
+        <HistoryPanel
+          fileId={activeFile.id}
+          canWrite={!isReadOnly}
+          onClose={() => setHistoryOpen(false)}
+        />
+      )}
+
+      {/* Floating Add Comment button (visible on text selection) */}
+      {editor && !isReadOnly && activeFile?.id && (
+        <AddCommentButton editor={editor} fileId={activeFile.id} />
+      )}
+
+      {/* Comment threads sidebar */}
+      {commentSidebarOpen && activeFile?.id && (
+        <CommentSidebar
+          fileId={activeFile.id}
+          editor={editor}
+          canWrite={!isReadOnly}
+        />
+      )}
     </div>
   );
 }

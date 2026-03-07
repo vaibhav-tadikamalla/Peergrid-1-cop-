@@ -9,6 +9,29 @@ import { tokenManager } from '@/lib/auth/tokenManager';
 const MSG_SYNC = 0;
 const MSG_AWARENESS = 1;
 
+/** Maximum reconnect delay in milliseconds. */
+const MAX_RECONNECT_DELAY_MS = 10_000;
+/** Maximum consecutive reconnect attempts before backing off to max. */
+const MAX_RETRY_COUNT = 20;
+
+/* ── Logging helpers (structured, safe for production) ────────────────────── */
+
+const LOG_PREFIX = '[PeerGrid:collab]';
+
+function logInfo(msg: string, data?: Record<string, unknown>) {
+  if (data) console.info(LOG_PREFIX, msg, data);
+  else console.info(LOG_PREFIX, msg);
+}
+
+function logWarn(msg: string, data?: Record<string, unknown>) {
+  if (data) console.warn(LOG_PREFIX, msg, data);
+  else console.warn(LOG_PREFIX, msg);
+}
+
+function logError(msg: string, err?: unknown) {
+  console.error(LOG_PREFIX, msg, err);
+}
+
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
 
 interface CollabUser {
@@ -28,7 +51,24 @@ interface UseCollaborationReturn {
   status: ConnectionStatus;
   connectedUsers: CollabUser[];
   userColor: string;
+  /** Server-sent permission error message, if any. Cleared on reconnect. */
+  permissionError: string | null;
   disconnect: () => void;
+}
+
+/**
+ * Try to send data on a WebSocket. Returns true on success.
+ * Catches and logs send failures so they never crash the Yjs event loop.
+ */
+function safeSend(ws: WebSocket, data: Parameters<WebSocket['send']>[0], label: string): boolean {
+  if (ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(data);
+    return true;
+  } catch (err) {
+    logWarn(`safeSend failed (${label})`, { readyState: ws.readyState });
+    return false;
+  }
 }
 
 export function useCollaboration({ fileId, userName }: UseCollaborationOptions): UseCollaborationReturn {
@@ -39,13 +79,46 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
   const [status, setStatus] = useState<ConnectionStatus>('disconnected');
   const [connectedUsers, setConnectedUsers] = useState<CollabUser[]>([]);
   const [userColor, setUserColor] = useState('#6366f1');
+  const [permissionError, setPermissionError] = useState<string | null>(null);
   const fileIdRef = useRef<string | null>(null);
+
+  // ── Listener tracking refs ────────────────────────────────────────────────
+  // These refs hold the currently-registered listener functions so we can
+  // remove them cleanly before registering new ones (prevents accumulation).
+  const onUpdateRef = useRef<((update: Uint8Array, origin: unknown) => void) | null>(null);
+  const onAwarenessRef = useRef<((changes: { added: number[]; updated: number[]; removed: number[] }) => void) | null>(null);
+  const onAwarenessUsersRef = useRef<(() => void) | null>(null);
+
+  /**
+   * Remove all Yjs/awareness listeners that were registered for the current
+   * WebSocket session.  Safe to call even if no listeners are registered.
+   */
+  const removeDocListeners = useCallback(() => {
+    const doc = ydocRef.current;
+    const awareness = awarenessRef.current;
+
+    if (onUpdateRef.current) {
+      doc.off('update', onUpdateRef.current);
+      onUpdateRef.current = null;
+    }
+    if (onAwarenessRef.current) {
+      awareness.off('change', onAwarenessRef.current);
+      onAwarenessRef.current = null;
+    }
+    if (onAwarenessUsersRef.current) {
+      awareness.off('change', onAwarenessUsersRef.current);
+      onAwarenessUsersRef.current = null;
+    }
+  }, []);
 
   const disconnect = useCallback(() => {
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = undefined;
     }
+    // Remove doc/awareness listeners BEFORE closing the WebSocket so no stale
+    // closure can attempt to send on a closing socket.
+    removeDocListeners();
     if (wsRef.current) {
       wsRef.current.onclose = null;
       wsRef.current.onerror = null;
@@ -55,7 +128,7 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
     }
     setStatus('disconnected');
     setConnectedUsers([]);
-  }, []);
+  }, [removeDocListeners]);
 
   useEffect(() => {
     if (!fileId) {
@@ -68,6 +141,7 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
     // stays valid for the current render (TipTap's useEditor already captured it).
     if (fileIdRef.current !== fileId) {
       if (fileIdRef.current !== null) {
+        removeDocListeners();
         ydocRef.current.destroy();
         ydocRef.current = new Y.Doc();
         awarenessRef.current = new awarenessProtocol.Awareness(ydocRef.current);
@@ -87,21 +161,32 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
       if (!token || destroyed) return;
 
       setStatus('connecting');
+      setPermissionError(null);
+
+      logInfo('connecting', { fileId, attempt: retryCount });
+
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      } catch (err) {
+        logError('WebSocket constructor failed', err);
+        setStatus('error');
+        return;
+      }
       wsRef.current = ws;
       authenticated = false;
 
       ws.binaryType = 'arraybuffer';
 
       ws.onopen = () => {
-        // Send auth message
-        ws.send(JSON.stringify({ type: 'auth', accessToken: token, fileId }));
+        logInfo('socket opened', { fileId });
+        safeSend(ws, JSON.stringify({ type: 'auth', accessToken: token, fileId }), 'auth');
       };
 
       ws.onmessage = (event) => {
+        // ── Pre-auth: expect JSON ───────────────────────────────────────
         if (!authenticated) {
-          // Expect JSON auth response
           try {
             const msg = JSON.parse(event.data as string);
             if (msg.type === 'auth_success') {
@@ -110,6 +195,8 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
               setUserColor(msg.color || '#6366f1');
               retryCount = 0;
 
+              logInfo('authenticated', { fileId, userId: msg.userId, role: msg.role });
+
               // Set local awareness
               awareness.setLocalStateField('user', {
                 name: userName,
@@ -117,35 +204,54 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
                 userId: msg.userId,
               });
 
+              // ── Remove any old listeners before registering new ones ──
+              removeDocListeners();
+
               // Listen for doc updates → send to server
               const onUpdate = (update: Uint8Array, origin: unknown) => {
                 if (origin === 'remote' || ws.readyState !== WebSocket.OPEN) return;
-                const encoder = encoding.createEncoder();
-                encoding.writeVarUint(encoder, MSG_SYNC);
-                syncProtocol.writeUpdate(encoder, update);
-                ws.send(encoding.toUint8Array(encoder));
+                try {
+                  const encoder = encoding.createEncoder();
+                  encoding.writeVarUint(encoder, MSG_SYNC);
+                  syncProtocol.writeUpdate(encoder, update);
+                  if (!safeSend(ws, encoding.toUint8Array(encoder), 'crdt-update')) {
+                    logWarn('CRDT update not sent — socket not open', { fileId });
+                  }
+                } catch (err) {
+                  logError('Failed to encode/send CRDT update', err);
+                }
               };
               doc.on('update', onUpdate);
+              onUpdateRef.current = onUpdate;
 
               // Listen for awareness updates → send to server
               const onAwareness = (changes: { added: number[]; updated: number[]; removed: number[] }) => {
                 if (ws.readyState !== WebSocket.OPEN) return;
-                const changedClients = [...changes.added, ...changes.updated, ...changes.removed];
-                const encoder = encoding.createEncoder();
-                encoding.writeVarUint(encoder, MSG_AWARENESS);
-                encoding.writeVarUint8Array(
-                  encoder,
-                  awarenessProtocol.encodeAwarenessUpdate(awareness, changedClients),
-                );
-                ws.send(encoding.toUint8Array(encoder));
+                try {
+                  const changedClients = [...changes.added, ...changes.updated, ...changes.removed];
+                  const encoder = encoding.createEncoder();
+                  encoding.writeVarUint(encoder, MSG_AWARENESS);
+                  encoding.writeVarUint8Array(
+                    encoder,
+                    awarenessProtocol.encodeAwarenessUpdate(awareness, changedClients),
+                  );
+                  safeSend(ws, encoding.toUint8Array(encoder), 'awareness');
+                } catch (err) {
+                  logError('Failed to encode/send awareness update', err);
+                }
               };
               awareness.on('change', onAwareness);
+              onAwarenessRef.current = onAwareness;
 
               // Send sync step 1
-              const syncEncoder = encoding.createEncoder();
-              encoding.writeVarUint(syncEncoder, MSG_SYNC);
-              syncProtocol.writeSyncStep1(syncEncoder, doc);
-              ws.send(encoding.toUint8Array(syncEncoder));
+              try {
+                const syncEncoder = encoding.createEncoder();
+                encoding.writeVarUint(syncEncoder, MSG_SYNC);
+                syncProtocol.writeSyncStep1(syncEncoder, doc);
+                safeSend(ws, encoding.toUint8Array(syncEncoder), 'sync-step1');
+              } catch (err) {
+                logError('Failed to send sync step 1', err);
+              }
 
               // Track user list from awareness
               const updateUsers = () => {
@@ -162,59 +268,111 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
                 setConnectedUsers(users);
               };
               awareness.on('change', updateUsers);
+              onAwarenessUsersRef.current = updateUsers;
               updateUsers();
 
               return;
             }
             if (msg.type === 'auth_error') {
+              logWarn('auth error from server', { reason: msg.reason, fileId });
               setStatus('error');
               ws.close();
               return;
             }
-            // Handle user_joined / user_left
+            // Handle user_joined / user_left during pre-auth race window
             if (msg.type === 'user_joined' || msg.type === 'user_left') {
               return;
             }
+            // Handle retry_after (server overloaded)
+            if (msg.type === 'retry_after') {
+              logWarn('server requested retry', { retryAfterMs: msg.retryAfterMs });
+              return;
+            }
           } catch {
-            // Not JSON — ignore
+            // Not JSON — ignore during pre-auth
           }
           return;
         }
 
-        // Binary Yjs message
+        // ── Post-auth: binary Yjs messages ──────────────────────────────
         if (event.data instanceof ArrayBuffer) {
-          const data = new Uint8Array(event.data);
-          const decoder = decoding.createDecoder(data);
-          const msgType = decoding.readVarUint(decoder);
+          try {
+            const data = new Uint8Array(event.data);
+            if (data.byteLength === 0) return; // empty frame guard
+            const decoder = decoding.createDecoder(data);
+            const msgType = decoding.readVarUint(decoder);
 
-          if (msgType === MSG_SYNC) {
-            const encoder = encoding.createEncoder();
-            encoding.writeVarUint(encoder, MSG_SYNC);
-            const syncMsgType = syncProtocol.readSyncMessage(decoder, encoder, doc, 'remote');
-            if (syncMsgType === 0) {
-              // Response message from sync step 1 → send to server
-              if (encoding.length(encoder) > 1) {
-                ws.send(encoding.toUint8Array(encoder));
+            if (msgType === MSG_SYNC) {
+              const encoder = encoding.createEncoder();
+              encoding.writeVarUint(encoder, MSG_SYNC);
+              const syncMsgType = syncProtocol.readSyncMessage(decoder, encoder, doc, 'remote');
+              if (syncMsgType === 0) {
+                // Response to sync step 1 → send sync step 2 to server
+                if (encoding.length(encoder) > 1) {
+                  safeSend(ws, encoding.toUint8Array(encoder), 'sync-step2');
+                }
               }
+            } else if (msgType === MSG_AWARENESS) {
+              const update = decoding.readVarUint8Array(decoder);
+              awarenessProtocol.applyAwarenessUpdate(awareness, update, 'remote');
+            } else {
+              // Unknown binary message type — log but do not crash
+              logWarn('unknown binary message type', { msgType, fileId });
             }
-          } else if (msgType === MSG_AWARENESS) {
-            const update = decoding.readVarUint8Array(decoder);
-            awarenessProtocol.applyAwarenessUpdate(awareness, update, 'remote');
+          } catch (err) {
+            logError('Failed to process binary message', err);
+          }
+          return;
+        }
+
+        // ── Post-auth: JSON control messages from server ────────────────
+        if (typeof event.data === 'string') {
+          try {
+            const msg = JSON.parse(event.data);
+            switch (msg.type) {
+              case 'error':
+                logWarn('server error', { message: msg.message, fileId });
+                if (msg.message === 'Read-only access') {
+                  setPermissionError(msg.message);
+                }
+                break;
+              case 'user_joined':
+                logInfo('user joined', { userId: msg.userId, displayName: msg.displayName });
+                break;
+              case 'user_left':
+                logInfo('user left', { userId: msg.userId });
+                break;
+              case 'permission_revoked':
+                logWarn('permission revoked by server', { fileId });
+                setPermissionError('Your access has been revoked');
+                break;
+              default:
+                logWarn('unhandled server JSON message', { type: msg.type });
+            }
+          } catch {
+            logWarn('unparseable post-auth text message', { fileId });
           }
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (destroyed) return;
+        logInfo('socket closed', { fileId, code: ev.code, reason: ev.reason, attempt: retryCount });
+        // Remove listeners to prevent stale closures from firing on the dead ws
+        removeDocListeners();
         setStatus('disconnected');
         authenticated = false;
-        // Reconnect with backoff
-        retryCount++;
-        const delay = Math.min(1000 * Math.pow(2, retryCount), 10000);
+        // Reconnect with exponential back-off (capped)
+        if (retryCount < MAX_RETRY_COUNT) {
+          retryCount++;
+        }
+        const delay = Math.min(1000 * Math.pow(2, retryCount), MAX_RECONNECT_DELAY_MS);
+        logInfo('scheduling reconnect', { fileId, delayMs: delay, attempt: retryCount });
         reconnectTimerRef.current = setTimeout(() => void connect(), delay);
       };
 
-      ws.onerror = () => {
+      ws.onerror = (ev) => {
+        logError('WebSocket error', ev);
         setStatus('error');
       };
     };
@@ -225,7 +383,7 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
       destroyed = true;
       disconnect();
     };
-  }, [fileId, userName, disconnect]);
+  }, [fileId, userName, disconnect, removeDocListeners]);
 
   return {
     ydoc: ydocRef.current,
@@ -233,6 +391,7 @@ export function useCollaboration({ fileId, userName }: UseCollaborationOptions):
     status,
     connectedUsers,
     userColor,
+    permissionError,
     disconnect,
   };
 }
